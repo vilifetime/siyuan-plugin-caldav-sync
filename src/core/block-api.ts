@@ -48,10 +48,21 @@ export interface ScanOptions {
   notebooks?: string[];
   /** 范围 = 打开的文档时的文档 ID 列表（由调用方从布局里取） */
   openDocIds?: string[];
-  /** 限定只扫这些文档（按 root_id 过滤）。传入时**忽略 scope 的 root 过滤**（daily/notebooks/open 都不套），只按 docIds 收口。用于「扫描当前文档」/「关闭文档时扫描」 */
+  /**
+   * 限定只扫这些文档（按 root_id 过滤）。用于「扫描当前文档」/「关闭文档时扫描」。
+   *
+   * ⚠️ **不是绕过范围的开关**：docIds 只把扫描再收窄到这几篇文档，笔记本 / 日记
+   *    这类归属条件照样叠加（见 scopeWhere）。唯一例外是 scope=open —— 刚关掉的
+   *    文档已经不在 open 集合里，此时由 docIds 精确取代 open 集合，否则删除会漏检。
+   */
   docIds?: string[];
   /** 同步前缀（要从块文字上剥掉，避免前缀被当成正文） */
   prefix?: string;
+  /**
+   * 用户**主动**点「扫描当前文档」时豁免自动扫描的范围（设置项 label 是「自动扫描…的范围」）。
+   * 仅在与 docIds 一起传入时生效；自动触发（关闭文档 / 同步周期）一律不传 → 范围照常生效。
+   */
+  ignoreScope?: boolean;
   /**
    * **增量水位**（`YYYYMMDDHHmmss`）：只取「最后修改时间晚于它」的块。
    * 不传 = 全量扫描。
@@ -101,28 +112,37 @@ const sql = async (caller: KernelCaller, stmt: string): Promise<any[]> => (await
  *
  * 返回 `null` = **范围内一个文档都没有** → 结果必然为空。
  * ⚠️ 绝不是「退化成全库」——那是另一种语义，静默扩大范围会吓到人。
+ *
+ * 2026-11-14 修（雄哥实机反馈）：原先 docIds 非空时直接 `return [root_id IN (...)]`，
+ * 把笔记本范围整条丢掉。结果「关闭范围外笔记本里的文档」时，该文档里几十个任务块
+ * 全被识别成新块 → 一次性新建一堆 VTODO 并触发改动数量告警（实测 43 条）。
+ * 范围只 gate「识别新块」，但它是**自动扫描的硬边界**，单文档路径同样要守。
+ *
+ * 两类条件正交叠加：① 文档收口 docIds → root_id IN (...)；
+ * ② 归属范围 notebooks / daily → box IN (...) / 日记属性。
+ * open 是「动态成员集合」而非归属边界：单文档扫描时由 docIds 精确取代它。
  */
 function scopeWhere(opts: ScanOptions): string[] | null {
-  if (opts.docIds && opts.docIds.length) {
-    // 指定文档：只按 root_id 收口，忽略 scope 的 root 过滤（daily/notebooks/open 都不套）
-    const ids = opts.docIds.filter(Boolean);
-    if (!ids.length) return null;
-    return [`root_id IN (${ids.map(sqlQuote).join(",")})`];
-  }
-  if (opts.scope === "daily") {
-    return [`root_id IN (SELECT block_id FROM attributes WHERE name LIKE '${DAILY_ATTR_LIKE}')`];
-  }
+  const parts: string[] = [];
+  const docIds = (opts.docIds || []).filter(Boolean);
+  const singleDoc = docIds.length > 0;
+  if (singleDoc) parts.push(`root_id IN (${docIds.map(sqlQuote).join(",")})`);
+
+  // 用户主动指定「扫描当前文档」= 比自动范围更明确的意图，豁免归属条件（只在有 docIds 时生效）
+  if (opts.ignoreScope && singleDoc) return parts;
+
   if (opts.scope === "notebooks") {
     const ids = (opts.notebooks || []).filter(Boolean);
     if (!ids.length) return null;
-    return [`box IN (${ids.map(sqlQuote).join(",")})`];
-  }
-  if (opts.scope === "open") {
+    parts.push(`box IN (${ids.map(sqlQuote).join(",")})`);
+  } else if (opts.scope === "daily") {
+    parts.push(`root_id IN (SELECT block_id FROM attributes WHERE name LIKE '${DAILY_ATTR_LIKE}')`);
+  } else if (opts.scope === "open" && !singleDoc) {
     const ids = (opts.openDocIds || []).filter(Boolean);
     if (!ids.length) return null;
-    return [`root_id IN (${ids.map(sqlQuote).join(",")})`];
+    parts.push(`root_id IN (${ids.map(sqlQuote).join(",")})`);
   }
-  return [];
+  return parts;
 }
 
 /**
@@ -193,11 +213,13 @@ export async function scanTaskBlocks(caller: KernelCaller, opts: ScanOptions): P
 }
 
 /**
- * 按 ID 精确取这些任务块（**带同样的范围过滤**）。
+ * 按 ID 精确取这些任务块（范围由传入的 opts 决定）。
  *
  * 用途：服务端那边改了（勾完成 / 改标题）而**块侧没动**的条目 ——
  * 增量扫描看不见它们（块没改 → `updated` 没变），得按 ID 把块捞回来对账，
  * 否则「手机上勾完成 → 回写到思源文档」这条链在增量模式下就断了。
+ * ⚠️ 对账路径（core/block-sync.ts）传的是**范围中性**的 opts：这些块是已建立的映射，
+ *    「识别新块」的范围不该挡住它们；只有 ID 是依据，判生死同理。
  */
 export async function scanTaskBlocksByIds(
   caller: KernelCaller,

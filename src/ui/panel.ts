@@ -14,7 +14,7 @@ import { occurrencesInRange } from "../core/ics";
 import { parseLocalStamp, stampOfMs, todayStamp, startOfWeek, addDays, isDateOnly, fmtTime, fmtDateCn, monthLabel, ordinalEn, diffDays } from "../core/date";
 import { icons } from "./icons";
 import { BRAND_ICON_HTML } from "./brand-icon";
-import { blockBadgeOn } from "../core/block-todo";
+import { blockBadgeOn, isBlockTodo } from "../core/block-todo";
 import { isMobile } from "./device";
 import { openEditor } from "./editor";
 import { openSettingsDialog } from "./settings-dialog";
@@ -85,6 +85,16 @@ export interface PanelCtx {
   sortMode: SortMode;
   /** 视图内导航（年视图跳月/日用），由 renderPanel 注入 */
   navigate?: (mode: ViewMode, cursor?: string) => void;
+  /**
+   * 提醒「打开」的定位键（keyOf(item)）：renderAll 完成后按 [data-open] 高亮并滚动到该条目。
+   * 找不到对应元素时静默退化（视图筛选可能把它挡掉）。
+   * ⚠️ 不是「一次性消费」：视图会被后台 renderAll（农历预热/sync/设置变更）用 innerHTML
+   * 整体重建，高亮 class 会随之丢失。故配套的 locateUntil 记录有效期，期间每次 renderAll
+   * 都重新给目标加高亮；到期后由 applyLocate 统一清空两个字段（2026-12-05 雄哥实测修复）。
+   */
+  locateKey?: string;
+  /** locateKey 的到期时间戳（Date.now()+ms）；未过期时每次 renderAll 重新应用高亮 */
+  locateUntil?: number;
   /** 文档任务块（issue #2）：笔记本列表（设置里「指定笔记本」多选要列出来），由入口注入 */
   listNotebooks?: () => Promise<Array<{ id: string; name: string }>>;
   /** 文档任务块：立即扫描一遍（设置区按钮），由入口注入 */
@@ -108,6 +118,10 @@ export interface PanelCtx {
    * 让内核立刻拿到新的 webhook / 提醒锚点设置并重排程。
    */
   pushReminderSnapshot?: () => void;
+  /**
+   * 「实时扫描文档任务块」开关保存后由设置页调用，让入口立即启停本地快显链路。
+   */
+  reconcileLiveScan?: () => void;
 }
 
 export function renderPanel(root: HTMLElement, ctx: PanelCtx): { destroy: () => void; refresh: () => void } {
@@ -199,6 +213,16 @@ export function renderPanel(root: HTMLElement, ctx: PanelCtx): { destroy: () => 
               与主行同缩进、再小一档字号，视觉上属于上面那行的脚注。
             -->
             <div class="caldav-calfilter-note" data-note="showExpired" hidden>${_t("（过期按")}[${_t("已完成")}]${_t("处理）")}</div>
+            <!-- 与「日历视图中显示待办任务」正交：那个挡的是待办这种 kind，
+                 这个只挡**文档任务块映射来的**待办（blockId 非空）。默认开（老数据兼容），
+                 关掉只是不显示，不删数据、不影响双向同步与「插入日记」。 -->
+            <label class="caldav-switch-line caldav-switch-line--inline caldav-calfilter-opt">
+              <span class="caldav-switch-label">${_t("视图中显示文档任务块待办")}</span>
+              <span class="caldav-switch">
+                <input type="checkbox" data-opt="showBlockTodos"/>
+                <span class="caldav-switch-track"></span>
+              </span>
+            </label>
             <div class="caldav-calfilter-foot">
               <!-- 不再写死「今日」：点了先弹范围选择（当日/本周/本月/所有） -->
               <button class="caldav-link" data-action="insert-diary">${_t("把日程与待办插入日记")}</button>
@@ -220,6 +244,7 @@ export function renderPanel(root: HTMLElement, ctx: PanelCtx): { destroy: () => 
   const app = root.querySelector(".caldav-app") as HTMLElement;
   const calfilterPop = root.querySelector(".caldav-calfilter-pop") as HTMLElement;
   const showTodosInput = root.querySelector('[data-opt="showTodos"]') as HTMLInputElement;
+  const showBlockTodosInput = root.querySelector('[data-opt="showBlockTodos"]') as HTMLInputElement;
   const showEventsInput = root.querySelector('[data-opt="showEvents"]') as HTMLInputElement;
   const showExpiredInput = root.querySelector('[data-opt="showExpired"]') as HTMLInputElement;
   const showExpiredRow = root.querySelector('[data-opt-row="showExpired"]') as HTMLElement;
@@ -308,6 +333,8 @@ export function renderPanel(root: HTMLElement, ctx: PanelCtx): { destroy: () => 
 
   function renderFilterOpts(): void {
     showTodosInput.checked = todosShownInCalendar();
+    // 文档任务块待办：未设置过（老数据）按开启处理，与 todosShownInCalendar 同口径
+    showBlockTodosInput.checked = ctx.store.settings.showBlockTodosInViews !== false;
     // 任务视图的两个开关：主开关决定第二层是否出现（联动规则见 setTaskViewEventsShown）
     showEventsInput.checked = ctx.store.settings.showEventsInTaskView === true;
     showExpiredInput.checked = ctx.store.settings.showExpiredEventsInTaskView === true;
@@ -372,6 +399,7 @@ export function renderPanel(root: HTMLElement, ctx: PanelCtx): { destroy: () => 
   function visibleOccurrences(startMs: number, endMs: number): Map<CalItem, string[]> {
     const enabled = new Set(enabledCalendars(ctx.store.settings).map((c) => c.url));
     const showTodos = todosShownInCalendar();
+    const showBlockTodos = ctx.store.settings.showBlockTodosInViews !== false;
     const out = new Map<CalItem, string[]>();
     for (const it of ctx.store.getAll()) {
       if (it.deleted) continue;
@@ -379,6 +407,8 @@ export function renderPanel(root: HTMLElement, ctx: PanelCtx): { destroy: () => 
       // 只影响日历视图（年/月/周/日）：关掉开关后只留日程事件。
       // 任务视图自己收集待办（见 view-task.ts），不读这个开关，因此不受影响。
       if (!showTodos && it.kind === "todo") continue;
+      // 本开关只挡文档任务块来源的待办，与上面按 kind 的开关正交。
+      if (!showBlockTodos && isBlockTodo(it)) continue;
       const occ =
         it.kind === "todo"
           ? todoDueOccurrences(it, startMs, endMs, ctx.store.settings.todoDuePosition)
@@ -420,12 +450,63 @@ export function renderPanel(root: HTMLElement, ctx: PanelCtx): { destroy: () => 
     }
   }
 
+  /**
+   * 提醒「打开」定位：cursor 已把视图翻到提醒那天，这里按 key 高亮并滚动到具体条目。
+   *
+   * 有效期模型（2026-12-05 雄哥实测修复）：视图 renderAll 会用 innerHTML 整体重建 DOM，
+   * 一次性加上的 is-located 会被冲掉（日程打开后必现：农历预热/sync/设置变更随时触发重绘）。
+   * 故改为：首次定位时记下 locateUntil=now+LOCATE_MS，期间每次 renderAll 都重新加高亮；
+   * 到期统一清 class 与字段。滚动只在首次做，避免后台重绘反复拽滚动条。
+   * 找不到元素时静默退化（视图筛选可能把它挡掉），不清 locateKey —— 下轮重绘再试。
+   * 2026-12-06 雄哥拍板：闪烁时长 4 秒 → 5 秒（与 CSS 动画 1.25s×4 对齐）。
+   */
+  const LOCATE_MS = 5000;
+  /** 本面板实例是否已为当前定位调度过到期清理（避免每次 renderAll 都排一个定时器） */
+  let locateTimerFor: string | undefined;
+  function applyLocate(): void {
+    const key = ctx.locateKey;
+    if (!key) return;
+    const now = Date.now();
+    if (!ctx.locateUntil) ctx.locateUntil = now + LOCATE_MS; // 首次定位：共享ctx记下到期时间
+    if (now >= ctx.locateUntil) {
+      // 兜底：到期定时器没跑（如面板重建），这次 renderAll 直接收尾
+      ctx.locateKey = undefined;
+      ctx.locateUntil = undefined;
+      locateTimerFor = undefined;
+      return;
+    }
+    // 每个面板实例各调度一次到期清理，各自摘掉自己 DOM 里的 class（避免残留成永久高亮）
+    if (locateTimerFor !== key) {
+      locateTimerFor = key;
+      setTimeout(() => {
+        root.querySelector(`[data-open=${JSON.stringify(key)}]`)?.classList.remove("is-located");
+        // 共享字段由最先到期的实例收尾即可（重复清是幂等的）
+        if (ctx.locateKey === key) {
+          ctx.locateKey = undefined;
+          ctx.locateUntil = undefined;
+        }
+      }, Math.max(0, ctx.locateUntil - Date.now()));
+    }
+    // 宏任务等渲染落定（周/日视图可能延迟排程）；每次 renderAll 都会走到这里重新加高亮
+    setTimeout(() => {
+      if (destroyed || ctx.locateKey !== key) return;
+      // JSON.stringify 把 key 包成合法 CSS 字符串（UID 可能含引号/反斜杠/|）
+      const el = root.querySelector<HTMLElement>(`[data-open=${JSON.stringify(key)}]`);
+      if (!el) return;
+      if (!el.classList.contains("is-located")) {
+        el.classList.add("is-located");
+        el.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+      }
+    }, 0);
+  }
+
   function renderAll(): void {
     if (destroyed) return;
     hideCtxMenu();
     renderCalList();
     renderFilterOpts();
     renderView();
+    applyLocate();
   }
 
   // ---- 右键菜单（日历/任务视图上的条目） ----
@@ -649,24 +730,31 @@ export function renderPanel(root: HTMLElement, ctx: PanelCtx): { destroy: () => 
   // 挂到 ctx 上，供编辑器「作废」等其它状态变更入口复用同一套延迟重排。
   ctx.deferResort = scheduleDeferredResort;
   function updateTodoCheckDOM(root: HTMLElement, key: string, done: boolean): void {
+    // 作废态要从 store 读真实状态：点 ⓧ 恢复为待办 / 编辑器里改作废，都要让所有视图就地同步，
+    // 否则月/周视图的 chip 会残留 is-cancelled 直到 3 秒后重排。
+    const cancelled = ctx.store.get(key)?.status === "CANCELLED";
     root
       .querySelectorAll<HTMLElement>(`[data-toggle="${key}"]`)
       .forEach((btn) => {
-        btn.title = done ? _t("标记未完成") : _t("标记完成");
+        btn.title = cancelled ? _t("恢复为待办") : done ? _t("标记未完成") : _t("标记完成");
         // ⚠️ 必须同步 textContent，不能只切 is-done class。
         // 任务视图的勾是**渲染时写死在 HTML 里**的（完成才有 ✓，见 view-task.ts），
         // 就地更新不重建 DOM，只切 class 的症状就是「圆圈填充了、勾子没有」。
         //   ⚠️ 只认这两个勾圈类，**不能一律赋 ✓**：
-        //   · `.cal-chip-check` 日历视图（view-common / view-week）✓ 常驻、CSS 控显隐
+        //   · `.cal-chip-check` 日历视图（view-common / view-week / view-list）按状态写 ✓ / ✕ / 空
         //   · `.cal-task-check` 任务视图（view-task）✓ 按完成态写进内容
         //   Dock 的 `.caldav-dock-check` 是真 <input type=checkbox>，不能被塞文字节点。
         if (btn.classList.contains("cal-chip-check") || btn.classList.contains("cal-task-check")) {
-          btn.textContent = done ? "✓" : "";
+          btn.textContent = cancelled ? "✕" : done ? "✓" : "";
+          btn.classList.toggle("is-cancelled", cancelled);
         }
       });
     root
       .querySelectorAll<HTMLElement>(`[data-open="${key}"]`)
-      .forEach((el) => el.classList.toggle("is-done", done));
+      .forEach((el) => {
+        el.classList.toggle("is-done", done);
+        el.classList.toggle("is-cancelled", cancelled);
+      });
   }
 
   /**
@@ -832,6 +920,13 @@ export function renderPanel(root: HTMLElement, ctx: PanelCtx): { destroy: () => 
   // 自动 renderAll + 落盘），不用在这里手动重渲染。
   showTodosInput.addEventListener("change", () => {
     ctx.store.settings.showTodosInCalendar = showTodosInput.checked;
+    ctx.store.saveSettings();
+  });
+
+  // 「视图中显示文档任务块待办」开关：同样走 saveSettings() 的 emit → 所有面板实例
+  // 自动重渲染。三处视图入口（日历 / 任务 / Dock）都在收集时读这个设置，无需手动重画。
+  showBlockTodosInput.addEventListener("change", () => {
+    ctx.store.settings.showBlockTodosInViews = showBlockTodosInput.checked;
     ctx.store.saveSettings();
   });
 
@@ -1429,6 +1524,7 @@ export function renderDockPanel(
     if (destroyed) return;
     const items = opts.store
       .getAll()
+      .filter((it) => opts.store.settings.showBlockTodosInViews !== false || !isBlockTodo(it))
       .filter((it) => matchesDockFilter(it, dockFilter))
       .filter((it) => matchesDockCategoryFilter(it, dockCategoryFilter))
       .filter((it) => matchesDockPriorityFilter(it, dockPriorityFilter))

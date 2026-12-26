@@ -24,7 +24,7 @@ import { occurrencesInRange } from "../core/ics";
 import type { CalItem, TaskFilterKey } from "../core/types";
 import { calEventColor, enabledCalendars, findCalendarByUrl, resolveDefaultCalendar } from "../core/types";
 import { calColorOf, escape, keyOfItem, matchesSearchQuery, todoDueOccurrences, type ViewArgs } from "./view-common";
-import { blockBadgeOn } from "../core/block-todo";
+import { blockBadgeOn, isBlockTodo } from "../core/block-todo";
 import { resolveTaskFilter, saveLastTaskFilter, TASK_FILTER_LABEL } from "./filter-pref";
 import { icons } from "./icons";
 import { t } from "../core/i18n";
@@ -161,6 +161,9 @@ export function renderTaskView({ ctx, viewEl }: ViewArgs): void {
   const enabled = new Set(enabledCalendars(ctx.store.settings).map((c) => c.url));
   const showEvents = ctx.store.settings.showEventsInTaskView === true;
   const showExpired = ctx.store.settings.showExpiredEventsInTaskView === true;
+  // 「视图中显示文档任务块待办」：与日历筛选浮层的同一个设置项，默认开（老数据兼容）。
+  // 任务视图自己收集待办（不读日历视图的 showTodosInCalendar），所以要在这里独立挡一道。
+  const showBlockTodos = ctx.store.settings.showBlockTodosInViews !== false;
   const rows: Row[] = [];
   const endMs = parseLocalStamp(addDays(today, 400)).getTime();
   const startMs = parseLocalStamp(addDays(today, -400)).getTime();
@@ -169,6 +172,7 @@ export function renderTaskView({ ctx, viewEl }: ViewArgs): void {
     if (it.kind !== "todo" && it.kind !== "event") continue;
     if (!enabled.has(it.calendarUrl)) continue;
     if (it.kind === "event" && !showEvents) continue;
+    if (!showBlockTodos && isBlockTodo(it)) continue;
 
     if (it.kind === "todo") {
       // 待办的归属时间段一律以「到期日期」为准（无到期日则进「无日期」）

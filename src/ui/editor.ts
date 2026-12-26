@@ -7,7 +7,7 @@ import { isMobile } from "./device";
 import { adoptMobileLayer } from "./mobile-layers";
 import type { Alarm, CalAttachment, CalCalendar, CalItem, CalKind, CategoryDef, Recurrence } from "../core/types";
 import { DEFAULT_CATEGORIES, accountOfUrl, calEventColor, enabledCalendars, findCalendarByUrl, resolveDefaultCalendar } from "../core/types";
-import { addDays, defaultStartStamp, isDateOnly, parseLocalStamp, stampOfMs, todayStamp, weekdayLabel } from "../core/date";
+import { addDays, defaultStartStamp, isDateOnly, parseLocalStamp, todayStamp, weekdayLabel } from "../core/date";
 import { attachSizeMaxBytes, convertItemKind, icsSizeMaxBytes, itemToEditedICS } from "../core/ics";
 import type { PanelCtx } from "./panel";
 import { escape } from "./view-common";
@@ -1096,31 +1096,56 @@ function bindEvents(ctx: PanelCtx, dialog: Dialog, el: HTMLElement, it: CalItem,
   function plusHour(stamp: string): string {
     const d = parseLocalStamp(stamp);
     d.setHours(d.getHours() + 1);
-    return stampOfMs(d.getTime()).slice(0, 16);
+    return stampOfMsLocal(d.getTime()).slice(0, 16);
   }
 
   /**
-   * 开始时间变化后的结束时间联动：
-   *  - 日程：结束时间为空、或早于开始时间 → 置为「开始 + 1 小时」
-   *  - 待办：开始/结束都允许为空；仅当已有结束时间早于开始时间时才置为「开始 + 1 小时」
-   * 比较用完整的「日期 + 时间」，因此跨天的结束时间（如 17 日 23:00 → 18 日 10:00）
-   * 不会被误判成「早于开始」而遭到改写。
+   * 开始日期/时间变化后的结束联动（2026-11-26 雄哥拍板）：
+   *  - 结束为空：日程补「开始 + 1 小时」，待办留空（待办允许无截止时间）；
+   *  - 结束早于开始（日程还要求不能相等）时：**结束日期直接对齐开始日期**；
+   *    若结束时刻也不晚于开始时刻，则沿用原来的「开始 + 1 小时」整段顺延
+   *    （23:00 → 次日 00:00，日期随小时进位），否则保存会撞上「结束时间需晚于开始时间」。
+   *    全天只比日期，结束日期设为开始日期。
+   * 比较用完整「日期 + 时间」，跨天条目（17 日 23:00 → 18 日 10:00）不会被误判。
    */
   function syncEndAfterStartChange(): void {
     const sd = f("startDate").value;
+    if (!sd) return; // 开始日期被清空时不做联动
+    const allDay = f("allDay").checked;
     const st = f("startTime").value;
-    if (!sd || !st) return; // 开始时间被清空或未选择时不做联动
-    const startStamp = `${sd}T${st}`;
+    if (!allDay && !st) return; // 非全天的开始时刻未选时不做联动
+    const startStamp = allDay ? sd : `${sd}T${st}`;
     const ed = f("endDate").value;
     const et = f("endTime").value;
-    const endStamp = ed && et ? `${ed}T${et}` : "";
-    if (!endStamp && isTodo) return; // 待办允许结束留空
-    if (endStamp && endStamp >= startStamp) return; // 结束不早于开始，保持原值
-    const next = plusHour(startStamp);
-    f("endDate").value = next.slice(0, 10);
-    f("endTime").value = next.slice(11, 16);
-    syncTimeText("endTime");
-    f("endTime").dispatchEvent(new Event("input")); // 让「持续」时长跟着重算
+    if (!ed) {
+      if (isTodo) return; // 待办允许结束留空
+      const next = allDay ? addDays(sd, 1) : plusHour(startStamp);
+      f("endDate").value = next.slice(0, 10);
+      if (!allDay) {
+        f("endTime").value = next.slice(11, 16);
+        syncTimeText("endTime");
+      }
+      f("endTime").dispatchEvent(new Event("input")); // 让「持续」时长跟着重算
+      return;
+    }
+    const endStamp = allDay || !et ? ed : `${ed}T${et}`;
+    // 待办只要求结束不早于开始（相等合法），日程要求严格晚于
+    const invalid = isTodo ? endStamp < startStamp : endStamp <= startStamp;
+    if (!invalid) return;
+    // 核心规则：开始往后挪，结束日期跟着改到开始那天（截图里开始 11/26、结束还停在 11/23）
+    f("endDate").value = sd;
+    if (!allDay) {
+      // 结束时刻若已晚于开始时刻就保留（19:00→20:00 只挪日期）；
+      // 否则沿用原规则整段顺延「开始 + 1 小时」（跨天时日期随小时进位）
+      if (!et || et <= st) {
+        const next = plusHour(startStamp);
+        f("endDate").value = next.slice(0, 10);
+        f("endTime").value = next.slice(11, 16);
+      }
+      syncTimeText("endTime");
+    }
+    f("endDate").dispatchEvent(new Event("input")); // 让「持续」时长跟着重算
+    f("endTime").dispatchEvent(new Event("input"));
   }
 
   function toggleTimePop(name: string): void {
@@ -1154,8 +1179,9 @@ function bindEvents(ctx: PanelCtx, dialog: Dialog, el: HTMLElement, it: CalItem,
       const [h, m] = (/^\d{2}:\d{2}$/.test(raw) ? raw : "09:00").split(":");
       inp.value = colKey === "h" ? `${timeItem.dataset.timeVal}:${m}` : `${h}:${timeItem.dataset.timeVal}`;
       syncTimeText(name);
-      if (name === "startTime") syncEndAfterStartChange(); // 开始时间变了 → 按规则联动结束时间
-      inp.dispatchEvent(new Event("input")); // 让「持续」时长跟着重算
+      // 开始时刻不再单独联动：统一由 input 事件触发（见下方日期/时间监听器），
+      // 这样手动输入开始时间、点时间选择器、改开始日期走的是同一条规则。
+      inp.dispatchEvent(new Event("input")); // 联动结束时间 + 重算「持续」
       pop
         ?.querySelectorAll<HTMLElement>(`.caldav-time-col[data-col="${colKey}"] .caldav-time-item`)
         .forEach((b) => b.classList.toggle("is-active", b === timeItem));
@@ -1227,12 +1253,16 @@ function bindEvents(ctx: PanelCtx, dialog: Dialog, el: HTMLElement, it: CalItem,
     }
     syncTimeText("startTime");
     syncTimeText("endTime");
+    syncEndAfterStartChange(); // 全天/非全天互切后也要保证结束不早于开始
     updateDuration();
   });
 
-  // 日期/时间变化时更新持续时长
+  // 日期/时间变化：开始字段统一做结束联动，四个字段都重算「持续」时长
   for (const name of ["startDate", "startTime", "endDate", "endTime"]) {
-    f(name).addEventListener("input", updateDuration);
+    f(name).addEventListener("input", () => {
+      if (name === "startDate" || name === "startTime") syncEndAfterStartChange();
+      updateDuration();
+    });
   }
 
   // 清空日期/时间按钮
@@ -1306,6 +1336,7 @@ function bindEvents(ctx: PanelCtx, dialog: Dialog, el: HTMLElement, it: CalItem,
     if (p.startTime) { f("startTime").value = p.startTime; syncTimeText("startTime"); }
     if (p.endDate) { f("endDate").value = p.endDate; f("endDate").dispatchEvent(new Event("input")); }
     if (p.endTime) { f("endTime").value = p.endTime; syncTimeText("endTime"); }
+    syncEndAfterStartChange(); // 识别出的结束若早于开始，也按同一规则对齐
   };
 
   // 粘贴自动识别日期：勾选开关后，在标题框粘贴含日期文本即抽取填入对应字段

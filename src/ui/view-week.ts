@@ -5,6 +5,8 @@ import { addDays, dateStampOfMs, isDateOnly, parseLocalStamp, startOfWeek, today
 import { calColorOf, escape, keyOfItem, occComparator, repeatMark, chinaDayBarHTML, weekdayCellHtml, type ViewArgs } from "./view-common";
 import { openDateAddMenu } from "./date-add-menu";
 import { t } from "../core/i18n";
+import { STATUS_CANCELLED } from "../core/task-state";
+import { layoutWeekBlocks } from "../core/week-layout";
 
 
 const HOUR_H = 44; // 每小时像素
@@ -106,9 +108,14 @@ export function renderWeekView({ ctx, viewEl, occurrences }: ViewArgs, days: num
         .sort(occComparator(ctx.sortMode))
         .map(({ it }) => {
           const k = keyOfItem(it);
+          const cancelled = it.status === STATUS_CANCELLED;
           const done = it.kind === "todo" && it.percent === 100;
-          const check = it.kind === "todo" ? `<button class="cal-chip-check" data-toggle="${k}">✓</button>` : "";
-          return `<div class="cal-chip cal-chip-allday ${done ? "is-done" : ""}" data-open="${k}" data-kind="${it.kind}" style="--cal-color:${calColorOf(ctx, it)}">${check}<span class="cal-chip-title">${it.rrule ? "↻" : ""}${escape(it.summary || t("(无标题)"))}</span></div>`;
+          const check = it.kind === "todo"
+            ? `<button class="cal-chip-check ${cancelled ? "is-cancelled" : ""}" data-toggle="${k}" title="${cancelled ? t("恢复为待办") : done ? t("标记未完成") : t("标记完成")}">${cancelled ? "✕" : "✓"}</button>`
+            : cancelled
+              ? `<span class="cal-chip-check is-cancelled" title="${t("已作废")}">✕</span>`
+              : "";
+          return `<div class="cal-chip cal-chip-allday ${done ? "is-done" : ""} ${cancelled ? "is-cancelled" : ""}" data-open="${k}" data-kind="${it.kind}" style="--cal-color:${calColorOf(ctx, it)}">${check}<span class="cal-chip-title">${it.rrule ? "↻" : ""}${escape(it.summary || t("(无标题)"))}</span></div>`;
         })
         .join("");
       return `<div class="cal-wk-allday-cell" data-day="${d}">${chips}</div>`;
@@ -117,9 +124,15 @@ export function renderWeekView({ ctx, viewEl, occurrences }: ViewArgs, days: num
 
   const gridCols = dayList
     .map((d) => {
-      const inner = blocks
-        .filter((b) => b.day === d)
-        .map((b) => {
+      const dayBlocks = blocks.filter((b) => b.day === d);
+      // 同一时刻的块并排分栏（雄哥 2026-11-16：两条 08:00 到期的待办只看到一条）。
+      // 按「显示区间」算连通重叠簇，见 core/week-layout.ts；返回值与 dayBlocks 同序，
+      // DOM 顺序保持不变（不改 z-index，也不改点击命中）。
+      const layout = layoutWeekBlocks(
+        dayBlocks.map((b) => ({ startMin: b.startMin, endMin: b.endMin, isTodo: b.it.kind === "todo" }))
+      );
+      const inner = dayBlocks
+        .map((b, bi) => {
           const k = keyOfItem(b.it);
           const top = (b.startMin / 1440) * 100;
           // 极短事件（不足 15 分钟）保底 15px 高，保证还能看见、点得到。
@@ -138,12 +151,27 @@ export function renderWeekView({ ctx, viewEl, occurrences }: ViewArgs, days: num
           // 也不至于比旧版事件地板还矮。
           if (top + height > 100) height = Math.max(100 - top, (15 / 1440) * 100);
           const startLabel = `${String(b.startMin / 60 | 0).padStart(2, "0")}:${String(b.startMin % 60).padStart(2, "0")}`;
+          const cancelled = b.it.status === STATUS_CANCELLED;
           const done = b.it.kind === "todo" && b.it.percent === 100;
           const check = b.it.kind === "todo"
-            ? `<button class="cal-chip-check" data-toggle="${k}" title="${done ? t("标记未完成") : t("标记完成")}">✓</button>`
+            ? `<button class="cal-chip-check ${cancelled ? "is-cancelled" : ""}" data-toggle="${k}" title="${cancelled ? t("恢复为待办") : done ? t("标记未完成") : t("标记完成")}">${cancelled ? "✕" : "✓"}</button>`
+            : cancelled
+              ? `<span class="cal-chip-check is-cancelled" title="${t("已作废")}">✕</span>`
+              : "";
+          const lay = layout[bi];
+          const split = lay.lanes > 1;
+          // 单栏：完全沿用 CSS 的 left:3px / right:5px 全宽定位，视觉零变化。
+          // 多栏：内联 left/width 并排，每栏两侧各留 3px、栏间 6px。
+          // right:auto 也一并内联 —— 内联优先级最高，可压住触摸端那段
+          // `.caldav-touch .cal-wk-block{left:1px;right:2px}`，否则 left+width+right
+          // 三者 over-constrained，窄屏会按宿主规则算宽（特异性打架的坑）。
+          const laneStyle = split
+            ? `;left:calc(${(lay.lane * 100) / lay.lanes}% + 3px);width:calc(${100 / lay.lanes}% - 6px);right:auto`
             : "";
-          return `<div class="cal-wk-block ${b.it.kind === "todo" ? "cal-wk-block-todo" : ""} ${done ? "is-done" : ""}${tierClassOf(height)}" data-open="${k}" data-kind="${b.it.kind}"
-            style="--cal-color:${calColorOf(ctx, b.it)};top:${top}%;height:${height}%">
+          // 并排后标题易被 ellipsis 截断，给个原生全文提示补偿；单栏块 DOM 保持原样。
+          const titleAttr = split ? ` title="${escape(b.it.summary || t("(无标题)"))}"` : "";
+          return `<div class="cal-wk-block ${b.it.kind === "todo" ? "cal-wk-block-todo" : ""} ${done ? "is-done" : ""} ${cancelled ? "is-cancelled" : ""}${split ? " is-split" : ""}${tierClassOf(height)}" data-open="${k}" data-kind="${b.it.kind}"${titleAttr}
+            style="--cal-color:${calColorOf(ctx, b.it)};top:${top}%;height:${height}%${laneStyle}">
             <div class="cal-wk-block-head">${check}<div class="cal-wk-block-title">${repeatMark(b.it)}${escape(b.it.summary || t("(无标题)"))}${b.it.location ? `<span class="cal-wk-block-loc-inline">📍 ${escape(b.it.location)}</span>` : ""}</div></div>
             <div class="cal-wk-block-time">${startLabel}</div>
             ${b.it.location ? `<div class="cal-wk-block-loc">📍 ${escape(b.it.location)}</div>` : ""}

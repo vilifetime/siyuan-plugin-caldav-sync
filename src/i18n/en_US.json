@@ -656,6 +656,7 @@
   "要把哪个范围的日程与待办写入日记？": "Which range of events and to-dos should be written into the daily note?",
   "覆盖": "Overwrite",
   "视图切换": "View Switch",
+  "视图中显示文档任务块待办": "Show document task-block to-dos in Views",
   "认证失败（401），请检查用户名密码": "Authentication failed (401); check the username and password",
   "认证失败（401）：用户名或密码错误": "Authentication failed (401): wrong username or password",
   "记录存在配置里，会随数据同步到其他设备（思源的端口每次启动都变，": "The choice lives in the settings file and syncs to your other devices (SiYuan's port changes on every launch, ",
@@ -808,5 +809,9 @@
   "内核已连接但测试接口缺失（kernel.js 可能未更新，请重启思源）": "Kernel connected but test API missing (kernel.js may be outdated, please restart SiYuan)",
   "openCalendarWindow": "Open Calendar in Separate Window",
   "在独立窗口打开日历": "Open Calendar in Separate Window",
-  "SECxxxxxxxx（机器人安全设置「加签」处复制）": "SECxxxxxxxx (copy it from the bot's \"Sign\" security settings)"
+  "SECxxxxxxxx（机器人安全设置「加签」处复制）": "SECxxxxxxxx (copy it from the bot's \"Sign\" security settings)",
+  "实时扫描文档任务块": "Live-scan document task blocks",
+  "开启后在文档里写下或修改任务块，约 2 秒内就会显示在插件列表中（仅本地快显，不立即上传 CalDAV；云端同步仍按定时同步或手动同步进行）": "When enabled, task blocks you write or edit in documents appear in the plugin list within ~2s (local preview only; no immediate CalDAV upload, server sync still follows scheduled or manual sync)",
+  "条改动超过实时扫描上限，留给下一次完整同步处理": "changes exceed the live-scan limit; left for the next full sync",
+  "按 ID 回读活跃块的结果被内核截断，本轮未推进增量水位线": "Re-reading active blocks by ID was truncated by the kernel; the incremental watermark was not advanced this round"
 }

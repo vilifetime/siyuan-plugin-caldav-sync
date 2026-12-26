@@ -6,7 +6,8 @@
  *
  *  这批全是**独立 value**，不参与 _t() 拼接语序，所以只改字典、不动源码。
  *  C 组（拼接片段）本轮未动；D 组（HTML 注释死键）已于 2026-11-08 单独一轮清理，
- *  字典从 921 键瘦身到 810 键，本测试只跟着更新键数断言，A/B 22 条译文不受影响。
+ *  字典从 921 键瘦身到 810 键，后因新增「视图中显示文档任务块待办」增至 811 键，
+ *  再因「实时扫描文档任务块」相关 4 条增至 815 键；A/B 22 条译文不受影响。
  *
  *  两条按雄哥指定译文，不要「顺手改得更地道」：
  *    未完成（未开始）        = Incomplete(Not started)
@@ -69,8 +70,8 @@ const assertAll = (dict) => {
   }
 };
 
-check("字典键集合完整（810 键，中英一一对应；D 组已删 111 条注释死键）", () => {
-  assert.strictEqual(Object.keys(en).length, 810);
+check("字典键集合完整（815 键，中英一一对应；D 组已删 111 条注释死键）", () => {
+  assert.strictEqual(Object.keys(en).length, 815);
   assert.deepEqual(Object.keys(en).sort(), Object.keys(zh).sort());
 });
 

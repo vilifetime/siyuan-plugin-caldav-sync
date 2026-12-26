@@ -6,7 +6,7 @@ import { Dialog, Plugin, openTab, openWindow, openMobileFileById, showMessage, t
 // pushMsg 在部分思源版本的 siyuan.d.ts 里没有声明（运行时通常存在），故用命名空间做存在性容错调用
 import * as siyuanApi from "siyuan";
 import "@/index.css";
-import { CalStore } from "@/core/store";
+import { CalStore, keyOf } from "@/core/store";
 import { SyncEngine } from "@/core/sync";
 import { setSecretSeed } from "@/core/secret";
 import { setDirectFallbackToProxy, httpRequest } from "@/core/http";
@@ -33,7 +33,7 @@ import { newDialog } from "@/ui/dialog";
 import { confirmBlockChanges } from "@/ui/change-alert-dialog";
 import type { KernelCaller } from "@/core/block-api";
 import { getTaskBlockById, getBlockRootId, setBlockSkip, listNotebooks, getBlockDetail, BLOCK_SKIP_ATTR } from "@/core/block-api";
-import { runBlockSync, convertBlock, unsyncBlock, clearBlockSync } from "@/core/block-sync";
+import { runBlockSync, runBlockPreview, runBlockDeleteCheck, extractDeletedBlockIds, convertBlock, unsyncBlock, clearBlockSync, BLOCK_PREVIEW_DEBOUNCE_MS, BLOCK_PREVIEW_POLL_MS } from "@/core/block-sync";
 import { isEnglish, setI18n, t as _t } from "./core/i18n";
 
 
@@ -140,6 +140,15 @@ export default class CalDavPlugin extends Plugin {
     dispose: () => void;
   } | null = null;
   private viewChangeHandler: ((e: Event) => void) | null = null;
+
+  /**
+   * 「实时扫描文档任务块」（issue #2 方案 A，本地快显）的运行时句柄。
+   * 事件/轮询双重触发，统一走 2 秒防抖 → runBlockPreview（只扫块、只改本地 store，
+   * 不调 syncAll / PUT）；开关关闭或插件卸载时全部清掉。
+   */
+  private liveScanTimer: ReturnType<typeof setTimeout> | null = null;
+  private liveScanPoll: ReturnType<typeof setInterval> | null = null;
+  private liveScanInflight = false;
 
   /**
    * 档2·真·内核后端：前端↔内核 RPC 方法名（与 src/kernel.ts 严格对齐）。
@@ -493,6 +502,9 @@ export default class CalDavPlugin extends Plugin {
     // 关闭当前文档时扫描该文档的任务块（受 onDocClose 开关 gate）：捕获刚关掉的文档里的改动 / 删除。
     // 用 destroy-protyle（detail = {protyle}）—— 文档 tab 真正销毁时才派发，比 switch-protyle（仅切换）精确。
     this.eventBus.on("destroy-protyle", (e: any) => this.onDocClose(e));
+    // 实时扫描文档任务块：内核 WebSocket 推来块事务（写下/改动/勾选任务块）→ 防抖快显。
+    // 未开开关时 onWsMain 直接返回，零开销；另有 5 秒低频兜底轮询防事件漏派发。
+    this.eventBus.on("ws-main", (e: any) => this.onWsMain(e));
 
     // [SPIKE issue #5] 从属窗口不跑「定时 / 调度」类后台任务（自动同步、提醒引擎、
     // 内核 RPC 推送）：避免在同一份数据上重复跑调度、重复弹提醒。但用户**手动**交互
@@ -505,6 +517,8 @@ export default class CalDavPlugin extends Plugin {
       }
       // 按当前设置决定是否启动提醒引擎（设置可能已开启）
       this.reconcileReminders();
+      // 按当前设置决定是否启动「实时扫描文档任务块」本地快显链路
+      this.reconcileLiveScan();
 
       // 档2·内核后端：监听内核拉首份数据请求 + 冷启动主动推一次快照。
       // 若没有打包 kernel.js（旧版），bind/call 都会静默失败，不影响前端既有提醒通道。
@@ -1121,6 +1135,8 @@ export default class CalDavPlugin extends Plugin {
       this.clearSecondaryWindowOpen();
     }
     this.sync.stopAutoSync();
+    if (this.liveScanTimer) { clearTimeout(this.liveScanTimer); this.liveScanTimer = null; }
+    if (this.liveScanPoll) { clearInterval(this.liveScanPoll); this.liveScanPoll = null; }
     this.reminder?.stop();
     this.reminder = undefined;
     // 侧栏观察器与 Dock 面板一并收掉（思源只摘自己接管的注册项，容器元素不动）
@@ -1224,10 +1240,22 @@ export default class CalDavPlugin extends Plugin {
    *  - 桌面端 → 主窗口页签；同一 id 的 custom 页签思源会自动聚焦已存在的实例（不再新建）
    *  - 移动端 → 全屏 Dialog（见 openMobilePanel）
    */
-  openPanelTab(mode?: ViewMode): void {
+  /**
+   * @param cursor 可选：跳转到指定日期（YYYY-MM-DD）。提醒「打开」用它翻到提醒那天。
+   * @param locateKey 可选：渲染完成后按 data-open 高亮并滚动到该条目（见 panel.ts applyLocate）。
+   */
+  openPanelTab(mode?: ViewMode, cursor?: string, locateKey?: string): void {
+    if (cursor) this.mainCtx.cursor = cursor;
+    if (locateKey) {
+      // 新定位要重置有效期：否则 4 秒内连续点两次提醒，第二次会继承第一次的到期时间
+      this.mainCtx.locateKey = locateKey;
+      this.mainCtx.locateUntil = undefined;
+    }
     if (mode) {
       this.mainCtx.viewMode = mode;
       notifyViewChange(mode);
+    }
+    if (mode || cursor || locateKey) {
       // 刷新旧面板只是顺带：它可能已经销毁（引用还在），一旦抛错就会把下面的
       // 「打开面板」整段吞掉 —— 那也是「点了入口没反应」的一种成因。这里兜住。
       try {
@@ -1559,7 +1587,9 @@ export default class CalDavPlugin extends Plugin {
         return self.kernel;
       },
       // 设置保存后由设置页调用，让内核立即拿到新设置重排程（见 settings-dialog bindSave）。
-      pushReminderSnapshot: () => self.pushReminderSnapshot()
+      pushReminderSnapshot: () => self.pushReminderSnapshot(),
+      // 「实时扫描文档任务块」开关保存后由设置页调用，立即启停本地快显链路
+      reconcileLiveScan: () => self.reconcileLiveScan()
     };
   }
 
@@ -1685,9 +1715,10 @@ export default class CalDavPlugin extends Plugin {
   }
 
   /** 跑一遍块对账（同步周期末尾 / 设置区「立即扫描」/ 块菜单「扫描任务块」共用）。
-   *  @param docIds 限定只扫这些文档（按 root_id）。传入时范围只收口到这些文档。
-   *  @param opts.full 强制全量扫描（手动「扫描全部」/「立即扫描」用；其余按增量 + 安全网）。 */
-  private async blockSyncPass(docIds?: string[], opts?: { full?: boolean }): Promise<{ text: string } | undefined> {
+   *  @param docIds 限定只扫这些文档（按 root_id）。只是再收窄，笔记本/日记范围照样生效。
+   *  @param opts.full 强制全量扫描（手动「扫描全部」/「立即扫描」用；其余按增量 + 安全网）。
+   *  @param opts.ignoreScope 仅用户主动「扫描当前文档」传 true：显式指定文档，豁免自动扫描范围。 */
+  private async blockSyncPass(docIds?: string[], opts?: { full?: boolean; ignoreScope?: boolean }): Promise<{ text: string } | undefined> {
     if (!this.store.settings.blockSyncEnabled) return undefined;
     const res = await runBlockSync({
       store: this.store,
@@ -1696,6 +1727,7 @@ export default class CalDavPlugin extends Plugin {
       openDocIds: () => this.openDocIds(),
       docIds,
       full: opts?.full,
+      ignoreScope: opts?.ignoreScope,
       // 改动数量告警：超过设置里的「一次同步改动数量告警值」先弹窗让用户确认
       confirm: (info) => confirmBlockChanges(info)
     });
@@ -1737,6 +1769,10 @@ export default class CalDavPlugin extends Plugin {
    * 文档 tab 真正关闭时：扫描**该文档**的任务块（受 onDocClose + 总开关 gate）。
    * 从 protyle 取出文档 root ID，按文档收口扫描 —— 这样即便范围设的是「打开的文档」，
    * 刚关掉的文档也能被扫到（否则它已不在 open 集合里，删除会漏检）。
+   *
+   * ⚠️ 但「笔记本 / 仅日记」这类**归属范围**是硬边界，docIds 不会绕过它们：
+   *    关闭范围外笔记本里的文档时，该文档的块不会被识别成新块（2026-11-14 修）。
+   *    判生死与已建立映射的双向回写仍按 ID 走，不受范围影响。
    */
   private onDocClose(e: any): void {
     try {
@@ -1754,6 +1790,100 @@ export default class CalDavPlugin extends Plugin {
     }
   }
 
+  /**
+   * 内核 WebSocket 主消息钩子：块事务到达时给「实时扫描」排一次防抖快显。
+   *
+   * 只认块内容变动类命令，避免 sync-start / sync-end / 提醒广播之类的消息
+   * 也触发扫块；未开开关时直接返回，零开销。
+   */
+  private onWsMain(e: any): void {
+    const s = this.store.settings;
+    if (!s.blockSyncEnabled || !s.blockSyncLiveScan || this.isSecondaryWindow) return;
+    const detail = e?.detail ?? e;
+    const cmd = detail?.cmd ?? detail?.data?.cmd ?? e?.cmd;
+
+    // 删块事件定点触发：不等 2 秒防抖、不跑全范围扫描，只复核事件点名的块 ID
+    const deletedIds = extractDeletedBlockIds(detail);
+    if (deletedIds.length) void this.runDeleteCheck(deletedIds);
+
+    if (cmd !== "transactions" && cmd !== "created" && cmd !== "updated" && cmd !== "deleted") return;
+    this.scheduleLiveScan();
+  }
+
+  /** 删块事件定点复核：只查那些 ID 是否还在内核里，确认不在就立即本地标删 */
+  private async runDeleteCheck(ids: string[]): Promise<void> {
+    try {
+      const r = await runBlockDeleteCheck(
+        {
+          store: this.store,
+          sync: this.sync,
+          caller: this.kernelCaller(),
+          openDocIds: () => this.openDocIds()
+        },
+        ids
+      );
+      if (r.deleted) {
+        this.refreshPanels();
+        this.reminder?.reschedule();
+      }
+    } catch (err) {
+      console.warn("[caldav] 删块事件定点复核失败（已忽略，交兜底轮询）", err);
+    }
+  }
+
+  /** 排一次 2 秒防抖的本地快显（连续输入只会在停手后扫一遍） */
+  private scheduleLiveScan(): void {
+    if (this.liveScanTimer) clearTimeout(this.liveScanTimer);
+    this.liveScanTimer = setTimeout(() => {
+      this.liveScanTimer = null;
+      void this.runLiveScan();
+    }, BLOCK_PREVIEW_DEBOUNCE_MS);
+  }
+
+  /** 跑一遍本地快显：只扫块、只改本地 store，不调 syncAll / PUT */
+  private async runLiveScan(): Promise<void> {
+    const s = this.store.settings;
+    if (!s.blockSyncEnabled || !s.blockSyncLiveScan || this.isSecondaryWindow || this.liveScanInflight) return;
+    this.liveScanInflight = true;
+    try {
+      const r = await runBlockPreview({
+        store: this.store,
+        sync: this.sync,
+        caller: this.kernelCaller(),
+        openDocIds: () => this.openDocIds()
+      });
+      if (r.created || r.updated || r.deleted) {
+        this.refreshPanels();
+        this.reminder?.reschedule();
+      } else if (r.message) {
+        console.info("[caldav] 实时扫描跳过本轮：", r.message);
+      }
+    } catch (err) {
+      console.warn("[caldav] 实时扫描文档任务块失败（已忽略）", err);
+    } finally {
+      this.liveScanInflight = false;
+    }
+  }
+
+  /** 按设置启停「实时扫描文档任务块」（启动与设置保存后调用） */
+  private reconcileLiveScan(): void {
+    const s = this.store.settings;
+    const want = !!s.blockSyncEnabled && !!s.blockSyncLiveScan && !this.isSecondaryWindow;
+    if (!want) {
+      if (this.liveScanTimer) { clearTimeout(this.liveScanTimer); this.liveScanTimer = null; }
+      if (this.liveScanPoll) { clearInterval(this.liveScanPoll); this.liveScanPoll = null; }
+      return;
+    }
+    if (this.liveScanPoll) return; // 已在运行
+    // 打开开关时重置快显水位线：首次快显全量扫一遍范围内块，把存量映射到本地列表（标脏，
+    // 等下一轮定时/手动同步再统一上传）；之后靠独立水位线只扫增量。
+    this.store.blockLiveWatermark = undefined;
+    this.store.blockLiveScopeSig = undefined;
+    this.store.blockLiveRecentIds = [];
+    this.liveScanPoll = setInterval(() => void this.runLiveScan(), BLOCK_PREVIEW_POLL_MS);
+    this.scheduleLiveScan();
+  }
+
   /** 块菜单「扫描任务块（当前文档）」：从点击的块反推所属文档，按该文档收口扫描 */
   private async scanBlockDoc(nodeId: string): Promise<void> {
     const s = this.store.settings;
@@ -1764,7 +1894,9 @@ export default class CalDavPlugin extends Plugin {
       return;
     }
     try {
-      const r = await this.blockSyncPass([rootId]);
+      // 用户主动点「扫描当前文档」= 显式指定文档，豁免「自动扫描…的范围」
+      // （否则扫范围外文档时点了没反应）；关闭文档等自动触发不传此标志，范围照常生效。
+      const r = await this.blockSyncPass([rootId], { ignoreScope: true });
       this.refreshPanels();
       showMessage(r?.text || _t("已扫描当前文档的任务块"), 4000, "info");
     } catch (err) {
@@ -1903,12 +2035,19 @@ export default class CalDavPlugin extends Plugin {
    */
   private fireReminder(item: CalItem, anchorISO: string, alarmMin: number): void {
     const { title, body } = this.reminderText(item, anchorISO, alarmMin);
-    const open = () => this.openPanelTab(item.kind === "todo" ? "task" : "month");
+    // 「打开」：切到对应视图、翻到提醒锚点那天，再按 keyOf(item) 高亮定位具体条目；
+    // 「编辑」：直接打开该条目编辑弹窗。两者都用提醒触发时手里的 item/anchorISO，
+    // 不需要额外的全局状态。
+    const cursor = anchorISO.slice(0, 10);
+    const locateKey = keyOf(item);
+    const open = () => this.openPanelTab(item.kind === "todo" ? "task" : "month", cursor, locateKey);
+    const edit = () => openEditor(this.mainCtx, { item });
 
     showReminderToast({
       title,
       body,
       onOpen: open,
+      onEdit: edit,
       onSnooze: (min) => this.snoozeReminder(item, anchorISO, alarmMin, min)
     });
     this.notifySystem(title, body, open);

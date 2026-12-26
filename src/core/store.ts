@@ -51,6 +51,10 @@ export class CalStore {
   blockScanFullAt?: number;
   /** 上次扫描时的范围签名：范围变了 → 水位线作废 */
   blockScanScopeSig?: string;
+  /** 实时扫描（本地快显）专用的增量水位线 / 范围签名 / 近期活跃块 ID，与主水位线互不干扰 */
+  blockLiveWatermark?: number;
+  blockLiveScopeSig?: string;
+  blockLiveRecentIds?: string[];
   /**
    * 即时推送成功上传/删除的**条目 key**（按 key 去重），下一轮 syncAll 合并进
    * 报告后清零。为什么按 key：同一条目被操作 N 次会推 N 次，按推送轮次计数会让
@@ -113,6 +117,11 @@ export class CalStore {
       this.blockScanWatermark = typeof data.sync?.blockScanWatermark === "number" ? data.sync.blockScanWatermark : undefined;
       this.blockScanFullAt = typeof data.sync?.blockScanFullAt === "number" ? data.sync.blockScanFullAt : undefined;
       this.blockScanScopeSig = data.sync?.blockScanScopeSig || undefined;
+      this.blockLiveWatermark = typeof data.sync?.blockLiveWatermark === "number" ? data.sync.blockLiveWatermark : undefined;
+      this.blockLiveScopeSig = data.sync?.blockLiveScopeSig || undefined;
+      this.blockLiveRecentIds = Array.isArray(data.sync?.blockLiveRecentIds)
+        ? data.sync.blockLiveRecentIds.filter((x): x is string => typeof x === "string" && !!x)
+        : undefined;
       this.keyring = (data as any).keyring || "";
       this.purgeBackup = data.purgeBackup;
     }
@@ -244,7 +253,10 @@ export class CalStore {
         pendingDeletedKeys: this.pendingDeletedKeys,
         blockScanWatermark: this.blockScanWatermark,
         blockScanFullAt: this.blockScanFullAt,
-        blockScanScopeSig: this.blockScanScopeSig
+        blockScanScopeSig: this.blockScanScopeSig,
+        blockLiveWatermark: this.blockLiveWatermark,
+        blockLiveScopeSig: this.blockLiveScopeSig,
+        blockLiveRecentIds: this.blockLiveRecentIds
       }
     });
   }

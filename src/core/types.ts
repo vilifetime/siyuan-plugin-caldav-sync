@@ -474,6 +474,13 @@ export interface CalSettings {
    */
   showTodosInCalendar?: boolean;
   /**
+   * 所有视图（日历年/月/周/日/列表、任务视图、Dock）是否显示**文档任务块映射来的待办**
+   * （kind=todo 且 blockId 非空），默认 true —— 老用户升级后不会突然少一批条目。
+   * 关掉后只是不显示：不删数据、不影响双向同步、也不影响「插入日记」。
+   * 与 showTodosInCalendar 正交：那个控制「待办这种 kind」，这个只控制「块来源的待办」。
+   */
+  showBlockTodosInViews?: boolean;
+  /**
    * 任务视图是否把日程事件（VEVENT）也列进来，默认 false（只列待办）。
    * 打开后才会出现第二层开关 showExpiredEventsInTaskView。
    */
@@ -585,6 +592,8 @@ export interface CalSettings {
    *
    * ⚠️ 范围**只 gate「识别新块」**这一步。已建立的映射，双向状态同步照常走 ——
    * 块 ID 全库可定位，块也只有开着文档才能被改，所以不受范围限制。
+   * 「关闭文档时扫描」/「扫描当前文档」这类单文档路径同样守这个边界（docIds 只是
+   * 再收窄到该文档，不是绕过范围）；唯一例外是 `open`，单文档时由该文档取代 open 集合。
    * 边角：整篇文档（或整个笔记本）被删且当时没被范围覆盖到 → 里面块的 VTODO
    * 检测不到「块已消失」，不会自动跟删（把范围临时调成「全部文档」扫一轮即可收尾）。
    */
@@ -616,6 +625,18 @@ export interface CalSettings {
    * 默认 false（保守：避免关文档时静默触发网络同步）。受总开关 gate。
    */
   blockSyncOnDocClose?: boolean;
+  /**
+   * 是否开启「实时扫描文档任务块」（issue #2 方案 A：本地快显）。
+   *
+   * 开启后，思源里写下或修改任务块，约 2 秒内就会在插件列表里看到对应条目。
+   * 这条链路**只扫块、只更新本地 store 并刷新视图，绝不调用 CalDAV 的 PUT/DELETE，
+   * 也不跑 syncAll** —— 新条目在本地标脏，等下一轮定时同步 / 手动同步再统一上传。
+   * 删除、服务端漂移回写、数量告警等仍由完整对账链路负责。
+   *
+   * 默认 true（写下任务块约 2 秒即可在插件列表看到；实测本机稳态每轮内核查询约 10~15ms，
+   * 开销很低，可在设置里关闭）。受总开关 gate。
+   */
+  blockSyncLiveScan?: boolean;
   /**
    * 是否用**增量扫描**（只查「最后修改时间」变动过的任务块）。默认 true。
    *
@@ -738,6 +759,7 @@ export const DEFAULT_SETTINGS: CalSettings = {
   webhookTemplate: "",
   webhookSecret: "",
   showTodosInCalendar: true,
+  showBlockTodosInViews: true,
   showEventsInTaskView: false,
   showExpiredEventsInTaskView: false,
   categories: DEFAULT_CATEGORIES,
@@ -770,6 +792,8 @@ export const DEFAULT_SETTINGS: CalSettings = {
   blockSyncOnStartup: true,
   blockSyncOnManualSync: true,
   blockSyncOnDocClose: false,
+  // 实时扫描（本地快显）默认开：本地只扫块、零 CalDAV 请求，用户可在设置里关闭
+  blockSyncLiveScan: true,
   // 增量扫描默认开（只查改动过的任务块）；关掉则每次全量
   blockSyncIncremental: true,
   // 一次同步改动超过 20 条就先弹窗确认（取代原单向保险，见字段注释）
@@ -821,6 +845,26 @@ export interface SyncState {
    * 范围一变 → 水位线不再覆盖新范围 → 下一轮自动退回全量。
    */
   blockScanScopeSig?: string;
+  /**
+   * 「实时扫描文档任务块」（本地快显）专用的增量水位线（epoch 毫秒）。
+   *
+   * 与 `blockScanWatermark` **必须分开**：快显只把块映射到本地并标脏、不上传，
+   * 若共用主水位线，下一轮完整对账会以为这些块已经看过了，从而漏掉云端上传。
+   * 快显推进自己的水位线，主链路照常全量/增量扫并负责把脏条目推上云。
+   */
+  blockLiveWatermark?: number;
+  /** 快显水位线对应的范围签名（范围变了 → 快显水位线作废） */
+  blockLiveScopeSig?: string;
+  /**
+   * 快显链路「按 ID 回读」的近期活跃块 ID（上限 200）。
+   *
+   * 为什么需要：思源内核在连续编辑同一块时，`blocks.updated` 可能停留在创建时刻
+   * （2026-12-26 实测：块写成「这是一个测试的文档块3」但 updated 仍是 21:00:15），
+   * 只靠 `updated > 水位线` 的增量扫描永远看不到后续补字，快显条目就卡在输入中间态。
+   * 记住最近触碰过的块 ID，每轮按 ID 精确回读当前 content（不依赖 updated），
+   * 就能在 2~5 秒内自动修正半成品文字；本轮不再活跃且已不脏的块自动移出。
+   */
+  blockLiveRecentIds?: string[];
 }
 
 export interface PersistData {

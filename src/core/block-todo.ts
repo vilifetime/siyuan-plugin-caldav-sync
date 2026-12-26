@@ -160,6 +160,17 @@ export function blockBadgeOn(settings: CalSettings): boolean {
 }
 
 /**
+ * 是否为「文档任务块」映射而来的待办。
+ *
+ * 视图层三处入口（日历 visibleOccurrences / 任务视图 / Dock）统一走这个判断，
+ * 免得各自写 `blockId` 判据、日后漂移成两种口径。身份锚点就是 Block ID
+ * （见本文件顶部说明），所以 blockId 非空即块来源，无其它标记需要比对。
+ */
+export function isBlockTodo(it: CalItem): boolean {
+  return it.kind === "todo" && !!it.blockId;
+}
+
+/**
  * 完成态的字段组合（与编辑器口径一致：完成=100%/COMPLETED，未完成=0%/NEEDS-ACTION）。
  *
  * ⚠️ 旧的二态接口，保留给非块来源的调用点（编辑器、面板等）。

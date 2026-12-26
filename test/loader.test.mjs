@@ -567,15 +567,33 @@ const dayWk = tabEl.querySelector(".cal-wk");
 assert.ok(/--cols:\s*1\b/.test(dayWk?.getAttribute("style") || ""), "日视图应把网格列数 --cols 设为 1（避免单列被压成 1/7 宽）");
 
 // ---- 月视图，点击条目 chip 打开编辑弹窗 ----
+// 不能依赖 seed 里的固定条目：seed-1/12 是今天凌晨，「已结束的日程不显示」会随
+// 运行时刻把它从月视图过滤掉（早上/晚上表现不同，已反复假红）。这里现场放一条
+// 三天后的非全天日程（固定 01:00-01:30），既不会被「已结束」过滤，也不受跨月/跨天边界影响。
+const future = new Date(Date.now() + 3 * 86400000);
+const f2 = (n) => String(n).padStart(2, "0");
+const fYmd = `${future.getFullYear()}-${f2(future.getMonth() + 1)}-${f2(future.getDate())}`;
+plugin.store.put({
+  uid: "loader-time-link@test",
+  kind: "event",
+  calendarUrl: "http://127.0.0.1:5232/testuser/work/",
+  href: "http://127.0.0.1:5232/testuser/work/loader-time-link.ics",
+  etag: '"v1"',
+  summary: "联动测试日程",
+  allDay: false,
+  start: `${fYmd}T01:00:00`,
+  end: `${fYmd}T01:30:00`,
+  dirty: false,
+  deleted: false
+});
 click(tabEl.querySelector('[data-view="month"]'));
-// 月视图按日期顺序排布，过去日期的条目会排在前面，这里按标题定位到目标条目
 const chip = [...tabEl.querySelectorAll("[data-open]")].find((el) =>
-  (el.textContent || "").includes("测试条目")
+  (el.textContent || "").includes("联动测试日程")
 );
-assert.ok(chip, "月视图应有「测试条目」chip");
+assert.ok(chip, "月视图应有非全天条目「联动测试日程」chip");
 click(chip);
 assert.ok(document.querySelector(".caldav-editor"), "编辑弹窗应打开");
-assert.ok(document.querySelector('[data-f="summary"]').value.includes("测试条目"), "弹窗应载入标题");
+assert.ok(document.querySelector('[data-f="summary"]').value.includes("联动测试日程"), "弹窗应载入标题");
 assert.ok(document.querySelector(".caldav-section--card"), "编辑弹窗应使用卡片分组");
 // 编辑既有条目必须能看到删除入口（此前误加了 it.raw 条件，从服务器拉取的条目无 raw → 按钮消失）
 const delBtn = document.querySelector('.caldav-editor-foot [data-action="delete"]');
@@ -651,12 +669,12 @@ assert.strictEqual(
 );
 probe.remove();
 probeStyle.remove();
-// ---- 开始时间变化后的结束时间联动 ----
-// 该条目原结束时间 01:30 早于新的开始时间 15:00 → 应被改写为「开始 + 1 小时」
+// ---- 开始时间变化后的结束时间联动（2026-11-26：结束日期对齐开始日期，时刻仍按原规则 +1 小时）----
+// 该条目原结束时间 01:30 早于新的开始时间 15:00 → 结束日期对齐、结束时刻顺延为 16:00
 assert.strictEqual(
   document.querySelector('[data-f="endTime"]').value,
   "16:00",
-  "开始时间晚于已有结束时间时，结束时间应自动改为开始时间 + 1 小时"
+  "开始时间晚于已有结束时间时，结束时刻应沿用原规则顺延为开始 + 1 小时"
 );
 assert.strictEqual(
   document.querySelector('[data-f="endDate"]').value,
@@ -1089,7 +1107,7 @@ assert.strictEqual(
   "待办改开始时间后，原本为空的结束时间应保持为空"
 );
 
-// B. 结束时间早于新的开始时间 → 顺延为「开始 + 1 小时」
+// B. 结束时间早于新的开始时间 → 结束日期对齐开始日期、结束时刻顺延 1 小时
 document.querySelectorAll(".caldav-editor").forEach((e) => e.remove());
 openTodo("测试条目 2");
 assert.strictEqual(document.querySelector('[data-f="endTime"]').value, "18:00", "前置：该待办结束时间为 18:00");
@@ -1097,7 +1115,12 @@ setStartHour("20");
 assert.strictEqual(
   document.querySelector('[data-f="endTime"]').value,
   "21:00",
-  "待办结束时间早于新的开始时间时，应顺延为开始时间 + 1 小时"
+  "待办结束时间早于新的开始时间时，结束时刻应沿用原规则顺延为开始 + 1 小时"
+);
+assert.strictEqual(
+  document.querySelector('[data-f="endDate"]').value,
+  document.querySelector('[data-f="startDate"]').value,
+  "待办结束早于开始时，结束日期应对齐开始日期"
 );
 
 // ---- 自定义提醒时间：多提醒列表（「添加提醒时间」/「添加预设」过去点了没反应）----

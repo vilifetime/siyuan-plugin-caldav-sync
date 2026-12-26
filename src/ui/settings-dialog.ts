@@ -533,6 +533,7 @@ export function openSettingsDialog(ctx: PanelCtx): Promise<void> {
         s.blockSyncOnStartup = !!($("input[data-s='blockSyncOnStartup']") as HTMLInputElement | null)?.checked;
         s.blockSyncOnManualSync = !!($("input[data-s='blockSyncOnManualSync']") as HTMLInputElement | null)?.checked;
         s.blockSyncOnDocClose = !!($("input[data-s='blockSyncOnDocClose']") as HTMLInputElement | null)?.checked;
+        s.blockSyncLiveScan = !!($("input[data-s='blockSyncLiveScan']") as HTMLInputElement | null)?.checked;
         s.blockSyncIncremental = !!($("input[data-s='blockSyncIncremental']") as HTMLInputElement | null)?.checked;
         const bsCal = $("select[data-s='blockSyncCal']")?.value || "";
         s.blockSyncCalendarUrl = bsCal || undefined;
@@ -573,6 +574,7 @@ export function openSettingsDialog(ctx: PanelCtx): Promise<void> {
         // 否则下次请求会拿着旧 nonce/旧密码重发，白挨一次 401
         clearAuthCache();
         ctx.sync.startAutoSync();
+        ctx.reconcileLiveScan?.();
         dialog.destroy();
         resolve();
         // persist() 只落盘、不 emit，所以保存后已打开的面板不会自己重渲染 ——
@@ -1320,6 +1322,13 @@ export function settingsHtml(s: CalSettings, mobile: boolean, expandedId?: strin
         ${_t("范围一变、或距上次全量超过")} 24 ${_t("小时，都会自动改做一次全量校准；关掉则每次都全量扫描。")}
       </p>
       <p class="caldav-set-hint">${_t("增量模式下如果执行了「一键清理」，按同步按钮只会同步上次同步时间之后的变动，如需立刻全量扫描，请使用文档中任务块的右键菜单项——扫描任务块（全部）。")}</p>
+      <label class="caldav-check-row">
+        <input type="checkbox" data-s="blockSyncLiveScan" ${s.blockSyncLiveScan ? "checked" : ""}/>
+        <span>${_t("实时扫描文档任务块")}</span>
+      </label>
+      <p class="caldav-set-hint">
+        ${_t("开启后在文档里写下或修改任务块，约 2 秒内就会显示在插件列表中（仅本地快显，不立即上传 CalDAV；云端同步仍按定时同步或手动同步进行）")}
+      </p>
 
       <div class="caldav-field-row">
         <div class="caldav-field">

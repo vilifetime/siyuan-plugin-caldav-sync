@@ -127,8 +127,8 @@ const assertAll = (dict) => {
 
 check("28 条定稿 value 逐字锁", () => assertAll(en));
 
-check("字典完整性：810 键、zh/en 键集合一致、en 无 CJK（D 组已删 111 条注释死键）", () => {
-  assert.strictEqual(Object.keys(en).length, 810);
+check("字典完整性：815 键、zh/en 键集合一致、en 无 CJK（D 组已删 111 条注释死键）", () => {
+  assert.strictEqual(Object.keys(en).length, 815);
   assert.deepEqual(Object.keys(zh).sort(), Object.keys(en).sort());
   const CJK = /[\u3400-\u9fff\u3000-\u303f\uff00-\uffef]/;
   for (const [k, v] of Object.entries(en)) assert.ok(!CJK.test(String(v)), `${k} 仍是中文`);

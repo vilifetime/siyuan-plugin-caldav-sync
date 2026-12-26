@@ -220,6 +220,24 @@ export function openMonthDayPopup(
       if (!target) return;
       if ((e.target as HTMLElement).closest(".cal-chip-check")) {
         e.stopPropagation();
+        // 作废项的 ⓧ 与主视图 data-toggle 同一语义：取消作废 → 恢复为普通待办。
+        // 不能走 toggleTodoDone —— 它只认 percent，会把 CANCELLED 直接改成 COMPLETED。
+        if (target.status === "CANCELLED") {
+          target.percent = 0;
+          target.status = "NEEDS-ACTION";
+          target.completedAt = undefined;
+          void ctx.sync.updateItem(target).then(() => {
+            chip.classList.remove("is-done", "is-cancelled");
+            const box = chip.querySelector(".cal-chip-check");
+            if (box) {
+              box.classList.remove("is-cancelled");
+              box.textContent = "";
+              box.setAttribute("title", _t("标记完成"));
+            }
+            onDone?.();
+          });
+          return;
+        }
         void toggleTodoDone(ctx, target).then(() => {
           // 浮层里那一行就地改状态，不必整个重建（重建会把滚动位置与浮层位置都弄丢）
           const done = target.percent === 100;

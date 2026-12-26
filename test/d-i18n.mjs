@@ -7,7 +7,8 @@
  *
  * 清理口径（清单建议，不是逐条改译文）：注释里的 `_t()` 还原成中文原文，
  * 字典里只服务于注释的死键删掉；21 个注释外也在用的共享 key
- * （新建 / 日程 / 待办 / 筛选 / 周 / …）保留。字典 921 → 810 键，en/zh 同步。
+ * （新建 / 日程 / 待办 / 筛选 / 周 / …）保留。字典 921 → 810 键，后新增开关增至 811 键，
+ * 再因「实时扫描文档任务块」增至 815 键，en/zh 同步。
  *
  * 关键约束：**注释里不得再有 _t() 调用**，否则删掉的 key 会在英文界面回退成中文，
  * 且 `i18n-en.mjs` 会把注释内部行当成真实调用去查字典。
@@ -107,10 +108,10 @@ check("设计笔记内容仍在（没有顺手把注释整段删掉）", () => {
   assert.match(settings, /「扫描清理」：段标题 \+ 两个动作按钮/);
 });
 
-console.log("\n② 字典瘦身：921 → 810，两端一致，死键不回流");
-check("en/zh 均 810 键、键集合一致、en value 无 CJK", () => {
-  assert.strictEqual(Object.keys(en).length, 810);
-  assert.strictEqual(Object.keys(zh).length, 810);
+console.log("\n② 字典瘦身：921 → 810，后增 815，两端一致，死键不回流");
+check("en/zh 均 815 键、键集合一致、en value 无 CJK", () => {
+  assert.strictEqual(Object.keys(en).length, 815);
+  assert.strictEqual(Object.keys(zh).length, 815);
   assert.deepEqual(Object.keys(zh).sort(), Object.keys(en).sort());
   const CJK = /[\u3400-\u9fff\u3000-\u303f\uff00-\uffef]/;
   for (const [k, v] of Object.entries(en)) assert.ok(!CJK.test(String(v)), `${k} 仍是中文`);

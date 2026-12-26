@@ -135,7 +135,9 @@ function makeCaller(rows, opts = {}) {
       const ids = parseIds(boxIn[1]);
       out = out.filter((r) => ids.includes(r.box));
     }
-    const idIn = /id IN \(([^)]*)\)/.exec(clean);
+    // ⚠️ 必须排除 `root_id IN (` 里的 `id IN (` 子串：否则单文档扫描会被误当成
+    //    「按块 ID 过滤」，扫描结果恒为空，范围类断言全变假绿（2026-11-14 发现）。
+    const idIn = /(?:^|[^A-Za-z0-9_])id IN \(([^)]*)\)/.exec(clean);
     if (idIn) {
       const ids = parseIds(idIn[1]);
       out = out.filter((r) => ids.includes(r.id));
@@ -266,9 +268,11 @@ const runOnce = async (over = {}) => {
     store,
     sync,
     caller,
-    openDocIds: () => [],
+    openDocIds: over.openDocIds || (() => []),
     docIds: over.docIds,
     full: over.full,
+    // 用户主动「扫描当前文档」的豁免（自动触发一律不传）
+    ignoreScope: over.ignoreScope,
     // 改动数量告警：由用例注入（不传 = 不告警，直接执行）
     confirm: over.confirm
   });
@@ -551,7 +555,9 @@ check("★单文档扫描：本文档里被删的块要真删（别把真删除�
 });
 
 check("★查存在性失败（内核报错）→ 本轮一条都不能删（查询失败 ≠ 块没了）", async () => {
-  const rows = [fakeBlock("b1", "甲", "20260101000000")];
+  // ⚠️ 必须让 b1 **真的在别的文档**且**不漂移**（文字与缓存一致），否则它会被
+  //    「按 ID 捞回漂移块」命中 → 不进 missing → 压根不会走存在性查询。
+  const rows = [fakeBlock("b1", "买牛奶", "20260101000000", { root_id: "doc2" })];
   // ⚠️ 映射的块 b1 **本轮扫不到**（它在别的文档里）→ 才会走「查存在性」这条分支
   const items = [mappedItem({ blockId: "b1" })];
   const { res, sync } = await runOnce({
@@ -851,6 +857,107 @@ check("没注入 confirm（如无人值守的环境）→ 不卡住，照常执�
   });
   assert.strictEqual(res.cancelled, undefined);
   assert.strictEqual(res.written, 3);
+});
+
+section("[blockscan] 单文档扫描的范围边界（2026-11-14 实机回归）");
+
+/** 范围外笔记本「work工作」里的一篇文档，用户关掉它时触发自动单文档扫描 */
+const scopeRows = () => [
+  fakeBlock("b-out-1", "范围外甲", "20260101000000", { root_id: "doc-out", box: "box-out" }),
+  fakeBlock("b-out-2", "范围外乙", "20260101000000", { root_id: "doc-out", box: "box-out" }),
+  fakeBlock("b-in-1", "范围内", "20260101000000", { root_id: "doc-in", box: "box-in" })
+];
+const notebookSettings = () => settings({ blockSyncScope: "notebooks", blockSyncNotebooks: ["box-in"] });
+
+check("单文档 + notebooks：扫描 SQL 同时带 root_id 与 box 条件", async () => {
+  const { caller, stmts } = makeCaller([]);
+  await bapi.scanTaskBlocks(caller, {
+    scope: "notebooks", notebooks: ["box-in"], docIds: ["doc-out"]
+  });
+  assert.match(stmts[0], /root_id IN \('doc-out'\)/, "文档收口要在");
+  assert.match(stmts[0], /box IN \('box-in'\)/, "笔记本范围不能被 docIds 丢掉");
+});
+
+check("★关闭范围外笔记本里的文档 → 一个都不新建（原本会新建 43 条并弹告警）", async () => {
+  const { res, sync, stmts } = await runOnce({
+    settings: notebookSettings(),
+    rows: scopeRows(),
+    docIds: ["doc-out"], // ← 关闭「AI开发」这类范围外文档
+    full: true
+  });
+  const scan = stmts.find((s) => /SELECT id, content, markdown/.test(s) && /root_id IN/.test(s));
+  assert.ok(scan, "应有扫描语句");
+  assert.match(scan, /box IN \('box-in'\)/, "范围必须叠加到单文档扫描上");
+  assert.strictEqual(res.scanned, 0, "范围外的块一个都不该被扫到");
+  assert.strictEqual(res.created, 0, "范围外文档不该新建任何 VTODO");
+  assert.strictEqual(sync.out.created.length, 0);
+});
+
+check("单文档在范围内 → 正常识别新块（别修过头）", async () => {
+  const { res, sync } = await runOnce({
+    settings: notebookSettings(),
+    rows: scopeRows(),
+    docIds: ["doc-in"],
+    full: true
+  });
+  assert.strictEqual(res.scanned, 1);
+  assert.strictEqual(res.created, 1);
+  assert.strictEqual(sync.out.created.length, 1);
+});
+
+check("用户主动「扫描当前文档」→ 豁免自动范围，仍按该文档扫", async () => {
+  const { res, stmts } = await runOnce({
+    settings: notebookSettings(),
+    rows: scopeRows(),
+    docIds: ["doc-out"],
+    ignoreScope: true,
+    full: true
+  });
+  assert.strictEqual(res.scanned, 2, "显式指定文档是更强的意图，不该被自动范围挡住");
+  assert.strictEqual(res.created, 2);
+  assert.doesNotMatch(stmts[0], /box IN \(/, "主动扫描不该再叠加自动范围条件");
+});
+
+check("scope=open + docIds：docIds 取代 open 集合（刚关掉的文档仍能扫到）", async () => {
+  const rows = [fakeBlock("b1", "刚关掉的文档", "20260101000000", { root_id: "doc-just-closed" })];
+  const { res, stmts } = await runOnce({
+    settings: settings({ blockSyncScope: "open" }),
+    openDocIds: () => ["doc-still-open"],
+    rows,
+    docIds: ["doc-just-closed"],
+    full: true
+  });
+  assert.strictEqual(res.scanned, 1, "刚关掉的文档不该被 open 集合挡住");
+  assert.doesNotMatch(stmts[0], /'doc-still-open'/);
+  assert.match(stmts[0], /'doc-just-closed'/);
+});
+
+check("notebooks 一个都不勾 + docIds → 不退化成全库", async () => {
+  const { res } = await runOnce({
+    settings: settings({ blockSyncScope: "notebooks", blockSyncNotebooks: [] }),
+    rows: scopeRows(),
+    docIds: ["doc-out"],
+    full: true
+  });
+  assert.strictEqual(res.scanned, 0, "空范围绝不能静默扩成全库");
+  assert.strictEqual(res.created, 0);
+});
+
+check("★已建立的映射（范围外块）仍按 ID 回写，不受范围/docIds 限制", async () => {
+  const it = mappedItem({ blockId: "b-out-1", status: "COMPLETED", percent: 100 });
+  // 只放范围外的已映射块，避免范围内新块混进 created 干扰断言
+  const rows = [fakeBlock("b-out-1", "买牛奶", "20260101000000", { root_id: "doc-out", box: "box-out" })];
+  const { res, sync } = await runOnce({
+    settings: notebookSettings(),
+    items: [it],
+    rows,
+    docIds: ["doc-in"], // 本轮只扫范围内文档，漂移块在范围外文档里
+    full: true
+  });
+  assert.strictEqual(res.written, 1, "服务端勾完成 → 范围外文档的块也该回写");
+  assert.strictEqual(sync.out.updated.length, 1);
+  assert.strictEqual(res.created, 0, "回写不等于新建");
+  assert.strictEqual(res.deleted, 0, "范围外不等于块没了");
 });
 
 await runAll();

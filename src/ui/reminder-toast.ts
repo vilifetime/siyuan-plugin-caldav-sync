@@ -20,8 +20,10 @@ import { t } from "../core/i18n";
 export interface ReminderToastOptions {
   title: string;
   body: string;
-  /** 点击「打开」 */
+  /** 点击「打开」：打开对应视图并定位到提醒条目 */
   onOpen?: () => void;
+  /** 点击「编辑」：直接打开该条目的编辑弹窗 */
+  onEdit?: () => void;
   /** 点击「稍后提醒」，参数为分钟数 */
   onSnooze?: (minutes: number) => void;
 }
@@ -117,6 +119,7 @@ export function showReminderToast(opts: ReminderToastOptions): void {
   <div class="caldav-reminder-body"></div>
   <div class="caldav-reminder-acts">
     <button class="caldav-reminder-act is-primary" type="button" data-act="open">${t("打开")}</button>
+    <button class="caldav-reminder-act" type="button" data-act="edit">${t("编辑")}</button>
     <button class="caldav-reminder-act" type="button" data-act="snooze">${t("稍后")} ${SNOOZE_MINUTES} ${t("分钟")}</button>
   </div>`;
   // 条目标题可能含 < > &，必须用 textContent 回填，不能拼进 innerHTML
@@ -133,6 +136,13 @@ export function showReminderToast(opts: ReminderToastOptions): void {
       dismiss(card);
       try {
         opts.onOpen?.();
+      } catch {
+        /* 忽略：打开失败不影响提醒本身 */
+      }
+    } else if (act === "edit") {
+      dismiss(card);
+      try {
+        opts.onEdit?.();
       } catch {
         /* 忽略：打开失败不影响提醒本身 */
       }

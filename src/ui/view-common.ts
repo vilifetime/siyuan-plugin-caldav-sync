@@ -198,12 +198,19 @@ export function matchesSearchQuery(it: CalItem, q: string): boolean {
  */
 export function monthChipHtml(it: CalItem, occ: string, calColor: string): string {
   const k = keyOfItem(it);
+  const cancelled = it.status === STATUS_CANCELLED;
   const done = it.kind === "todo" && it.percent === 100;
-  const check = it.kind === "todo" ? `<button class="cal-chip-check" data-toggle="${k}" title="${done ? t("标记未完成") : t("标记完成")}">✓</button>` : "";
+  // 与列表/任务视图同一口径：作废待办的 ⓧ 可点（恢复为待办），作废日程只做展示。
+  // 缺了这一支，作废项在月视图会被画成「普通未完成待办」（蓝色空心圈、无删除线）。
+  const check = it.kind === "todo"
+    ? `<button class="cal-chip-check ${cancelled ? "is-cancelled" : ""}" data-toggle="${k}" title="${cancelled ? t("恢复为待办") : done ? t("标记未完成") : t("标记完成")}">${cancelled ? "✕" : "✓"}</button>`
+    : cancelled
+      ? `<span class="cal-chip-check is-cancelled" title="${t("已作废")}">✕</span>`
+      : "";
   const timeRow = it.allDay
     ? ""
     : `<div class="cal-chip-row cal-chip-row-time"><span class="cal-chip-time">${occ.slice(11, 16)}</span></div>`;
-  return `<div class="cal-chip cal-chip-month ${done ? "is-done" : ""}" data-open="${k}" data-kind="${it.kind}" style="--cal-color:${calColor}">
+  return `<div class="cal-chip cal-chip-month ${done ? "is-done" : ""} ${cancelled ? "is-cancelled" : ""}" data-open="${k}" data-kind="${it.kind}" style="--cal-color:${calColor}">
     <div class="cal-chip-row">${check}<span class="cal-chip-title">${repeatMark(it)}${escape(it.summary || t("(无标题)"))}</span></div>
     ${timeRow}
   </div>`;
